@@ -1,8 +1,9 @@
-"""Penmanshiel turbine anomaly detection via Newton's Direct Query API.
+"""Penmanshiel turbine anomaly detection with Newton Omega 1.5 on the Inference API.
 
-No lenses, no sessions, no SSE plumbing: each window is classified with the
-`atai-newton-omega-model` pattern — per-channel Omega embeddings over `/api/lens/query`,
-scored by a local KNN against an n-shot library of reference windows.
+Each window is embedded by Omega 1.5 (model `omega-embedding`) inside one
+Inference API session whose `window_size` is set
+to the demo's 128-row window, in one call carrying all channels, then scored by
+a local KNN against an n-shot library of reference windows.
 
 - `replay_events()` streams raw SCADA ticks (no inference).
 - `BackgroundClassifier` classifies the demo turbines' windows in a background
@@ -29,19 +30,25 @@ import queue
 import random
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from typing import Generator
 
+import atexit
+
 import pandas as pd
-from archetypeai.api_client import ArchetypeAI
+from archetypeai import ApiError, ArchetypeAI
 
 import projections
 from data_loader import discover_turbines, load_turbine_window
 
 logger = logging.getLogger(__name__)
 
-OMEGA_MODEL = "OmegaEncoder::omega_embeddings_1_4"
+# Omega 1.5 on the Inference API. Its embeddings differ from Omega 1.4's, so a
+# library built with one can't score windows from the other.
+OMEGA_MODEL = "omega-embedding"
+# Without a session the model cuts input into 1024-sample windows; a session
+# overrides window_size/step_size so one EMBED_WINDOW-row slice is exactly one
+# window. Omega 1.5 left-pads and masks windows shorter than 1024 internally.
+SESSIONS_PATH = "/inference/sessions"
 
 # Leakage-free n-shot references (see module docstring). Multiple windows per
 # class. The `fault` class is a DIFFERENT turbine (WT05) than the ones we
@@ -85,7 +92,7 @@ RICH_COLUMNS: list[tuple[str, str]] = [
     ("wind_dir", "Wind direction (°)"),
 ]
 
-# Direct Query Omega + local KNN windowing. One window length for the n-shot
+# Omega + local KNN windowing. One window length for the n-shot
 # library and the turbines under test so embeddings are comparable.
 EMBED_WINDOW = 128    # rows per window (~21h at 10-min cadence)
 HEALTHY_STEP = 96     # library: overlapping healthy windows
@@ -93,23 +100,13 @@ FAULT_STEP = 16       # library: dense windows over the short sustained outage
 HEALTHY_CAP = 18      # cap healthy windows to balance against the (few) fault windows
 DATA_STEP = 256       # live: one verdict per ~1.8 days (~50 per 3-month turbine)
 KNN_K = 5
-OMEGA_MAX_CONCURRENCY = 6   # bounded per-channel fan-out (the skill's thread-pool pattern)
 OMEGA_RETRIES = 3
-OMEGA_TIMEOUT = 30
-
 # Precomputed n-shot library (atai-newton-omega-model-data-prep pattern): the
 # reference set is static, so embed it offline once with `python build_library.py`
-# and load the (scaler + vectors) from disk at runtime — no /api/lens/query calls or
+# and load the (scaler + vectors) from disk at runtime — no embed calls or
 # "Building reference library…" wait on cold start. Falls back to a live build
 # if the file is missing or its config fingerprint no longer matches.
 LIBRARY_PATH = os.path.join(os.path.dirname(__file__), "library.json")
-
-
-@dataclass
-class TurbineRequest:
-    wt_id: str
-    start: str = DEMO_START
-    end: str = DEMO_END
 
 
 def _resolve_endpoint(raw: str) -> str:
@@ -253,11 +250,9 @@ def _scale_frame(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-# ---------- Direct Query Omega embedding + local KNN ----------
+# ---------- Omega embedding (Inference API session) + local KNN ----------
 
-# Official Archetype AI Python client, per the atai-newton-omega-model skill's
-# references/_common.py (the /api/lens/query POST goes through the client's retrying
-# transport). Built once, lazily.
+# Official Archetype AI Python client (its retrying transport makes the POST).
 _client_lock = threading.Lock()
 _client: ArchetypeAI | None = None
 
@@ -270,36 +265,43 @@ def _get_client() -> ArchetypeAI:
             if not key:
                 raise RuntimeError("ATAI_API_KEY is not set")
             endpoint = _resolve_endpoint(os.environ.get("ATAI_API_ENDPOINT", ""))
-            _client = ArchetypeAI(key, api_endpoint=endpoint)
+            _client = ArchetypeAI(key, api_endpoint=endpoint, client="agent_skills")
         return _client
 
 
-def _embed_channel(channel: list[float]) -> list[float]:
-    """One /api/lens/query per channel → flat 768-d vector, via the official client. Retries transient failures."""
-    client = _get_client()
-    body = json.dumps({
-        "query": "",
-        "model": OMEGA_MODEL,
-        "normalize_input": False,
-        "events": [{"type": "data.numeric_array", "event_data": {"contents": [channel]}}],
-    })
-    last: Exception | None = None
-    for attempt in range(OMEGA_RETRIES):
-        try:
-            payload = client.requests_post(
-                f"{client.api_endpoint}/lens/query",
-                data_payload=body,
+def _session_values() -> dict:
+    return {"window_size": EMBED_WINDOW, "step_size": EMBED_WINDOW}
+
+
+_session_lock = threading.Lock()
+_session_id: str | None = None
+
+
+def _get_session(replace: str | None = None) -> str:
+    """Open the Omega session once; reopen it if `replace` is the current id."""
+    global _session_id
+    with _session_lock:
+        if _session_id is None or _session_id == replace:
+            client = _get_client()
+            session = client.requests_post(
+                f"{client.api_endpoint}{SESSIONS_PATH}",
+                data_payload=json.dumps({"model": OMEGA_MODEL, "values": _session_values()}),
                 additional_headers={"Content-Type": "application/json"},
             )
-            vec = (payload.get("response") or {}).get("response")
-            if not isinstance(vec, list) or not isinstance(vec[0], (int, float)):
-                raise RuntimeError(f"unexpected Omega response shape: {str(vec)[:120]}")
-            return vec
-        except Exception as exc:  # noqa: BLE001
-            last = exc
-            if attempt < OMEGA_RETRIES - 1:
-                time.sleep(0.5 * (attempt + 1))
-    raise RuntimeError(f"Omega embed failed after {OMEGA_RETRIES} tries: {last}")
+            _session_id = session["id"]
+            logger.info("Opened Omega session %s with %s", _session_id, session.get("values"))
+        return _session_id
+
+
+@atexit.register
+def _cancel_session() -> None:
+    """Free our place under the org's session limit; an idle session would expire anyway."""
+    if _session_id is None or _client is None:
+        return
+    try:
+        _client.requests_post(f"{_client.api_endpoint}{SESSIONS_PATH}/{_session_id}/cancel", data_payload=b"")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _channels_from(scaled_slice: pd.DataFrame) -> list[list[float]]:
@@ -307,13 +309,44 @@ def _channels_from(scaled_slice: pd.DataFrame) -> list[list[float]]:
 
 
 def _embed_window(scaled_channels: list[list[float]]) -> list[float]:
-    """Per-channel embeds (bounded parallel fan-out) concatenated into one vector."""
-    with ThreadPoolExecutor(max_workers=OMEGA_MAX_CONCURRENCY) as ex:
-        per_channel = list(ex.map(_embed_channel, scaled_channels))
-    out: list[float] = []
-    for v in per_channel:
-        out.extend(v)
-    return out
+    """One session query with all channels → 768-d per channel, concatenated."""
+    client = _get_client()
+    body = json.dumps({
+        "model": OMEGA_MODEL,
+        "query": "",
+        "events": [{"type": "data.numeric_array", "event_data": {"contents": scaled_channels}}],
+    })
+    expected = 768 * len(scaled_channels)
+    last: Exception | None = None
+    for attempt in range(OMEGA_RETRIES):
+        session_id = _get_session()
+        try:
+            payload = client.requests_post(
+                f"{client.api_endpoint}{SESSIONS_PATH}/{session_id}/query",
+                data_payload=body,
+                additional_headers={"Content-Type": "application/json"},
+                idempotent=True,  # same window, same vector: safe to resend
+            )
+            resp = payload.get("response") or {}
+            # A window shorter than window_size comes back as success=false with
+            # an empty response and no error message.
+            if not resp.get("success"):
+                raise RuntimeError(f"Omega serving returned success=false: {str(resp)[:120]}")
+            rows = resp["response"]
+            if len(rows) != 1 or len(rows[0]) != expected:
+                raise RuntimeError(f"expected 1 x {expected} embedding, got {len(rows)} x {len(rows[0]) if rows else 0}")
+            return rows[0]
+        except ApiError as exc:
+            last = exc
+            # A session ends for good when it expires or the model is redeployed.
+            codes = {e.get("code") for e in (exc.errors or [])}
+            if codes & {"session_not_running", "not_found"}:
+                _get_session(replace=session_id)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+        if attempt < OMEGA_RETRIES - 1:
+            time.sleep(0.5 * (attempt + 1))
+    raise RuntimeError(f"Omega embed failed after {OMEGA_RETRIES} tries: {last}")
 
 
 def _knn(vec: list[float], library: list[tuple[list[float], str]], k: int = KNN_K):
@@ -362,6 +395,8 @@ def _library_fingerprint() -> dict:
     """Config that determines the embeddings — a disk library only loads if it matches."""
     return {
         "model": OMEGA_MODEL,
+        "endpoint": SESSIONS_PATH,
+        "session_values": _session_values(),
         "embed_window": EMBED_WINDOW,
         "feature_columns": [c for c, _ in FEATURE_COLUMNS],
         "reference_windows": REFERENCE_WINDOWS,
@@ -370,7 +405,7 @@ def _library_fingerprint() -> dict:
 
 
 def _build_library_live() -> list[tuple[list[float], str]]:
-    """Embed the n-shot reference windows via Omega `/api/lens/query` → KNN library of (vec, label).
+    """Embed the n-shot reference windows with Omega 1.5 → KNN library of (vec, label).
 
     Healthy windows are abundant; fault windows come from one short sustained
     outage. We cap healthy to HEALTHY_CAP so the (few) fault windows aren't
@@ -456,7 +491,7 @@ def library_projection() -> projections.Projection:
 
 
 class BackgroundClassifier:
-    """Classify the demo turbines' windows via Direct Query + KNN in a thread.
+    """Classify the demo turbines' windows with Omega 1.5 + KNN in a thread.
 
     Emits newton_status / newton_prediction / newton_error events onto a queue;
     app.py drains them (`drain()`) and paces predictions onto the replay timeline

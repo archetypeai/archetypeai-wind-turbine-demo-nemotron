@@ -1,20 +1,22 @@
 # Penmanshiel · live turbine anomaly monitor · Omega × NVIDIA Nemotron
 
-Fork of [`archetypeai-wind-turbine-demo`](https://github.com/archetypeai/archetypeai-wind-turbine-demo) that adds **NVIDIA Nemotron fault briefs** (with a toggle to compare against Newton C 2.6). Newton Omega + local KNN still decide healthy / fault; when a turbine is committed to `fault`, Nemotron (NVIDIA hosted API, default `nvidia/nemotron-3-ultra-550b-a55b`) gets the flagged window's SCADA statistics next to the healthy peer's over the same hours and returns a short brief — what changed, the likely cause, what to check — shown under the fault entry in the anomaly feed. See [NVIDIA Nemotron fault briefs](#nvidia-nemotron-fault-briefs).
+Fork of [`archetypeai-wind-turbine-demo`](https://github.com/archetypeai/archetypeai-wind-turbine-demo) that adds **NVIDIA Nemotron fault briefs** (with a toggle to compare against Newton C 2.6). Newton Omega + local KNN still decide healthy / fault; when a turbine is committed to `fault`, Nemotron (NVIDIA hosted API, default `nvidia/nemotron-3.5-super-vl-120b-a12b`) gets the flagged window's SCADA statistics next to the healthy peer's over the same hours and returns a short brief — what changed, the likely cause, what to check — shown under the fault entry in the anomaly feed. See [NVIDIA Nemotron fault briefs](#nvidia-nemotron-fault-briefs).
 
 ![Anomaly feed with an NVIDIA Nemotron brief under WT09's Oct 17 fault: 78 kW vs WT01's 516 kW, pitch 57° (feathered), stopped 13.2 h in wind — suggests a pitch-system fault or safety trip, with three checks](images/wind-turbine-nemotron-brief.png)
 
-A side-by-side live demo of [Archetype AI's Newton](https://www.archetypeai.io/) **Direct Query API** classifying real wind-turbine SCADA telemetry. Three months of data from the Penmanshiel wind farm are replayed at hourly cadence in the browser; each ~21-hour window is embedded by the Omega encoder (one `/api/lens/query` per channel) and scored by a **local KNN** against an n-shot library of `healthy` / `fault` reference windows — no lens, no session, no SSE plumbing. The verdicts drive the per-turbine state, the anomaly feed, and the SVG blade colours in real time.
+*Recorded with an earlier version of the demo (Omega 1.4, a longer replay). The current replay starts on Oct 25, so this WT09 event isn't in it.*
 
-**All classification — every state badge, every anomaly feed entry, every blade colour — comes from Newton.** There is no local heuristic; the Flask backend is a thin replay-streamer plus a background Direct-Query classifier (built on the official `archetypeai` Python client). The only other model writes the fault briefs and never changes a verdict: NVIDIA Nemotron by default, or Newton C 2.6 via the feed's toggle.
+A side-by-side live demo of [Archetype AI's Newton](https://www.archetypeai.io/) **Inference API** classifying real wind-turbine SCADA telemetry. Five weeks of data from the Penmanshiel wind farm are replayed at hourly cadence in the browser; each ~21-hour window is embedded by Newton Omega 1.5 (one query per window, all four channels) and scored by a **local KNN** against an n-shot library of `healthy` / `fault` reference windows. The verdicts drive the per-turbine state, the anomaly feed, and the SVG blade colours in real time.
+
+**All classification — every state badge, every anomaly feed entry, every blade colour — comes from Newton.** There is no local heuristic; the Flask backend is a thin replay-streamer plus a background Omega classifier (built on the official `archetypeai` Python client). The only other model writes the fault briefs and never changes a verdict: NVIDIA Nemotron by default, or Newton C 2.6 via the feed's toggle.
 
 The dataset features a documented frequency-converter outage on **WT01** in early November 2019. Its healthy peer **WT09** runs the same hardware on the same hill in the same minute-by-minute wind. The demo invites you to watch Newton find the difference.
 
 ## What the app does
 
 - **Replays** 888 hourly SCADA ticks (2019-10-25 → 2019-12-01) for WT01 + WT09 over an SSE stream, driven by a **Start / Stop** control.
-- **Classifies each 128-sample (~21 h) window via Direct Query** — the four signal channels are embedded by the Omega encoder (one `/query` per channel, fanned out in parallel) and scored by a local KNN against the n-shot library (see [Architecture](#architecture-direct-query--local-knn)).
-- **Runs the classifier in a background thread** and drains `newton_prediction` verdicts onto the SSE stream (~50 windows per turbine), paced to the replay timeline so a verdict surfaces as the playhead reaches its window.
+- **Classifies each 128-sample (~21 h) window** — the four signal channels are embedded together by Newton Omega 1.5 (one session query per window) and scored by a local KNN against the n-shot library (see [Architecture](#architecture)).
+- **Runs the classifier in a background thread** and drains `newton_prediction` verdicts onto the SSE stream (21 windows per turbine), paced to the replay timeline so a verdict surfaces as the playhead reaches its window.
 - **Emits debounced anomaly events** on strong-majority verdict transitions (`fault` ↔ `healthy`) — see [Anomaly logic](#anomaly-logic) for the why.
 - **Renders the dashboard** in the Archetype AI design system (Geist sans + Geist Mono, OKLCH palette, 2 px radii, FlatLogItem-style feed). Following [`agent-skills/DESIGN.md`](https://github.com/archetypeai/agent-skills/blob/main/DESIGN.md) — see [`templates/index.html`](templates/index.html) and [`static/style.css`](static/style.css).
 
@@ -27,7 +29,7 @@ The demo needs (all in the WT01–10 SCADA zip):
 - **WT01 + WT09** full-year 10-minute SCADA — the two turbines replayed live
 - **WT05 + WT06** full-year 10-minute SCADA — the n-shot reference turbines (fault outage / autumn-healthy)
 
-The replay window (Sept 1 → Dec 1, ~13 k rows per turbine) is a slice of those CSVs. The n-shot references are **leakage-free** — they share no turbine-and-time with what we classify, so WT01's November fault is genuinely *unseen* (`_build_library()` asserts this before building):
+The replay window (Oct 25 → Dec 1, about 5,300 rows per turbine) is a slice of those CSVs. The n-shot references are **leakage-free** — they share no turbine-and-time with what we classify, so WT01's November fault is genuinely *unseen* (`_build_library()` asserts this before building):
 
 | Class | Source | Window | Why disjoint from the live data |
 |---|---|---|---|
@@ -35,7 +37,7 @@ The replay window (Sept 1 → Dec 1, ~13 k rows per turbine) is a slice of those
 | `healthy` | WT06 | 2019-10-01 → 2019-10-22 | a different turbine (autumn baseline → matches the live season) |
 | `fault` | WT05 | 2019-03-08 06:00 → 03-10 00:00 | a different turbine's sustained ~36 h frequency-converter outage |
 
-Per the [`atai-newton-omega-model`](https://github.com/archetypeai/agent-skills/tree/main/skills/atai-newton-omega-model) skill, every window is z-scored per channel with a global scaler fit on the reference pool and embedded with `normalize_input: false` (preserving cross-window amplitude). Healthy windows are capped to balance the KNN vote against the fewer fault windows. **Why cross-turbine for `fault`:** WT01's only 2019 fault is the November event we replay — using it as the reference would be leakage, so the fault class is learned from WT05's *same-type* outage instead, and detecting WT01's is genuine generalization.
+Per the [`atai-newton-omega-inference-api`](https://github.com/archetypeai/agent-skills/tree/main/skills/atai-newton-omega-inference-api) skill, every window is z-scored per channel with a global scaler fit on the reference pool, so the library and live windows share one reference frame. Healthy windows are capped to balance the KNN vote against the fewer fault windows. **Why cross-turbine for `fault`:** WT01's only 2019 fault is the November event we replay — using it as the reference would be leakage, so the fault class is learned from WT05's *same-type* outage instead, and detecting WT01's is genuine generalization.
 
 ### Fetching the data
 
@@ -93,7 +95,7 @@ cd archetypeai-wind-turbine-demo-nemotron
 # Credentials
 cp .env.example .env
 # Edit .env with your ATAI_API_KEY, ATAI_API_ENDPOINT and NVIDIA_API_KEY (nvapi-…, build.nvidia.com)
-# Optional: NEMOTRON_MODEL (default nvidia/nemotron-3-ultra-550b-a55b)
+# Optional: NEMOTRON_MODEL (default nvidia/nemotron-3.5-super-vl-120b-a12b)
 
 # Virtual env — use whichever python3 you have (verified on 3.12 and 3.14).
 # No `activate` step: every command below calls .venv/bin/ explicitly.
@@ -116,6 +118,12 @@ re-run `build_library.py` to refresh the file. With the library precomputed, run
 only needs the **WT01 + WT09** data; the reference turbines (WT05, WT06) are only read
 when building the library.
 
+**Free trial:** the free trial also serves Newton Omega 1.5, so classification and Nemotron briefs work there with `ATAI_API_ENDPOINT=https://try.archetypeai.app/api`. Newton C 2.6 briefs need a production account.
+
+**Nemotron models get retired or stop being served to an account** (a 404 or 410 in the brief's error). Pick a current one at https://build.nvidia.com and set `NEMOTRON_MODEL`.
+
+Offline tests: `.venv/bin/pip install pytest && .venv/bin/python -m pytest`.
+
 Press **Start** to begin the replay (and **Stop** to end it). The library load is
 near-instant, so classification begins right away.
 
@@ -134,24 +142,23 @@ near-instant, so classification begins right away.
   - Each fault is briefed by **both** models in parallel. The **Nemotron / Newton C** toggle in the feed header picks which brief every fault row shows (NVIDIA Nemotron by default) — switching never refetches.
 - **Omega embeddings panel** (under the grid, collapsed by default): a 2D projection of the embedding space per turbine — see [Embedding panel](#embedding-panel).
 
-<a id="architecture-direct-query--local-knn"></a>
-## Architecture: Direct Query + local KNN
+## Architecture
 
-There is **no lens and no session** in this demo. Each window is embedded with one stateless `POST /api/lens/query` call per channel against the Omega encoder, and classification is a plain k-nearest-neighbour vote against an in-memory reference library — entirely on our side. This is the [`atai-newton-omega-model`](https://github.com/archetypeai/agent-skills/tree/main/skills/atai-newton-omega-model) skill's recommended downstream pattern.
+The app opens one Inference API session on `omega-embedding` (Newton Omega 1.5) with its window size set to the demo's 128 rows, then embeds each window with one query carrying all four channels. Classification is a plain k-nearest-neighbour vote against an in-memory reference library — entirely on our side. This is the [`atai-newton-omega-inference-api`](https://github.com/archetypeai/agent-skills/tree/main/skills/atai-newton-omega-inference-api) skill's pattern.
 
 ```mermaid
 flowchart TB
     subgraph offline["Offline, once · build_library.py"]
         direction LR
         ref["Reference windows<br/>WT05 fault · WT06/WT09 healthy"] --> zs1["z-score<br/>global scaler"]
-        zs1 --> emb1[["Omega /query<br/>one call per channel ×4"]]
+        zs1 --> emb1[["Omega 1.5 session<br/>one query, 4 channels"]]
         emb1 --> lib[("library.json<br/>4×768-d vectors + labels")]
     end
 
     subgraph live["Per window · BackgroundClassifier"]
         direction LR
         slice["WT01 / WT09 slice<br/>128 rows ≈ 21 h"] --> zs2["z-score<br/>same scaler"]
-        zs2 --> emb2[["Omega /query<br/>one call per channel ×4"]]
+        zs2 --> emb2[["Omega 1.5 session<br/>one query, 4 channels"]]
         emb2 --> knn["KNN k=5<br/>class + votes"]
     end
 
@@ -170,11 +177,11 @@ flowchart TB
 
 ### How it works
 
-1. **Build the library once, offline** (`build_library.py` → `save_library`). The curated reference windows (table above) are sliced, z-scored with a single global scaler fit on the reference pool, embedded channel-by-channel, and concatenated into one vector per window — then persisted to `library.json` with the scaler and a config fingerprint. Healthy windows are capped (`HEALTHY_CAP`) so the KNN vote isn't swamped by the larger healthy class. `_assert_disjoint()` runs first and raises if any reference window overlaps the live turbines/time — leakage fails loudly rather than silently inflating accuracy. At runtime `_build_library()` loads `library.json` instantly (no `/query` calls); if it's missing or the fingerprint changed, it rebuilds live. This is the [`atai-newton-omega-model-data-prep`](https://github.com/archetypeai/agent-skills/tree/main/skills/atai-newton-omega-model-data-prep) offline/runtime split.
+1. **Build the library once, offline** (`build_library.py` → `save_library`). The curated reference windows (table above) are sliced, z-scored with a single global scaler fit on the reference pool, embedded (all four channels in one query, returned as one 3072-value vector per window) — then persisted to `library.json` with the scaler and a config fingerprint. Healthy windows are capped (`HEALTHY_CAP`) so the KNN vote isn't swamped by the larger healthy class. `_assert_disjoint()` runs first and raises if any reference window overlaps the live turbines/time — leakage fails loudly rather than silently inflating accuracy. At runtime `_build_library()` loads `library.json` instantly (no embed calls); if it's missing or the fingerprint changed, it rebuilds live. This is the [`atai-newton-omega-model-data-prep`](https://github.com/archetypeai/agent-skills/tree/main/skills/atai-newton-omega-model-data-prep) offline/runtime split.
 2. **Classify in the background** (`BackgroundClassifier`). A worker thread walks both live turbines' replay windows, embeds each the same way, runs `_knn(vec, library, k=KNN_K)`, and pushes `newton_prediction` events (with `class`, `votes`, and a `tick_index` mapping the window onto the replay timeline) onto a queue. `app.py` drains that queue and *releases* each prediction when the visible timeline reaches its `tick_index`, so predictions stay aligned with the scrubbing playhead.
-3. **Per-channel fan-out with retries** (`_embed_window`). The four channels for a window are embedded concurrently through a `ThreadPoolExecutor` (`OMEGA_MAX_CONCURRENCY`), each call retried up to `OMEGA_RETRIES` times — the same bounded-concurrency `embed()` shape the skill uses.
+3. **One session query per window, with retries** (`_embed_window`). All four channels go in a single request. A `success: false` response or a wrong-sized vector counts as a failure and is retried up to `OMEGA_RETRIES` times, opening a new session first if the old one has ended. An `atexit` hook cancels the session, since an organization may hold at most 16 open sessions on the model.
 
-All of this lives in [`newton_client.py`](newton_client.py); the official [`archetypeai`](https://pypi.org/project/archetypeai/) Python client makes the `/query` calls via `client.requests_post`.
+All of this lives in [`newton_client.py`](newton_client.py); the official [`archetypeai`](https://pypi.org/project/archetypeai/) Python client makes the session calls via `client.requests_post`.
 
 ## NVIDIA Nemotron fault briefs
 
@@ -183,8 +190,8 @@ For every non-silent anomaly whose new state is `fault`, the browser calls `POST
 1. **Summarises both turbines over the flagged window** at 10-minute cadence — mean / min / max for wind, power, rotor RPM, pitch, gear-oil and generator-bearing temperature, grid frequency — plus hours with wind above cut-in (4 m/s) and hours *stopped in wind* (power ≤ 10 kW above cut-in).
 2. **Calls the selected model** with the same prompt, asking for JSON: `observation`, `likely_cause`, `checks[]`.
    - **Nemotron:** `https://integrate.api.nvidia.com/v1/chat/completions`, reasoning off (`chat_template_kwargs: {enable_thinking: false}`).
-   - **Newton C 2.6:** `Newton::c2_6_8b_fp8_260424d7a55d5e` on Archetype's `/query`, with the prompt in `instruction_prompt`.
-   - **Timing (API only, not shown in the UI):** the call is timed alone — after the SCADA statistics, before parsing — and returned as `latency_ms`; a cached brief keeps the time of the call that produced it. Measured in parallel: WT09 Oct 17 — Nemotron 1.8 s, Newton C 2.6 2.2 s; WT01 Nov 4 — Nemotron ~1.5 s, Newton C 2.6 ~2–5 s. Both models point to the pitch system for WT09 and cite feathered pitch and a stopped rotor for WT01.
+   - **Newton C 2.6:** `newton-c-2.6` on Archetype's `POST /api/inference/query`, with the prompt in `instruction_prompt`.
+   - **Timing (API only, not shown in the UI):** the call is timed alone — after the SCADA statistics, before parsing — and returned as `latency_ms`; a cached brief keeps the time of the call that produced it. Measured on production (2026-12-29) on WT01's Nov 2 window: Nemotron 2.8 s, Newton C 2.6 1.7 s. Both cite feathered pitch and a stopped rotor, and suggest a turbine-side trip rather than a grid outage.
 3. **Validates** the reply has all three fields before it reaches the UI; on failure the endpoint returns an error and the row says the model was unavailable for that window.
 
 Neither model sees the turbine status logs, so the cause named is inferred from SCADA alone and is framed as a hypothesis for the operator. Without `NVIDIA_API_KEY` in `.env`, Nemotron briefs show as unavailable; switch the toggle to Newton C, which uses the Archetype key the demo already needs.
@@ -195,7 +202,7 @@ KNN on a small n-shot library returns the occasional split (4-1, 3-2) vote on bo
 
 Validated on held-out windows (none in the library): WT01's November fault is detected as it develops — the onset window still reads healthy, then flips to fault.
 
-The "healthy" peer isn't fault-free either: the replay also flags **WT09 on 2019-10-17 → 10-19**. That's a real event, not a false positive — WT09's status log records a ~23 h stop starting 2019-10-17 13:29 (*Charging circuit pitch*, with battery charge-cycle errors on all three pitch axes). The Nemotron brief for that window, written from SCADA alone, points to a pitch-system fault.
+WT09, the healthy peer, raises no alerts in this replay. It isn't fault-free all year: its status log records a ~23 h stop starting 2019-10-17 13:29 (*Charging circuit pitch*), before the replay starts. An earlier version of this demo, on Omega 1.4 and a longer replay, flagged that stop; Omega 1.5 doesn't.
 
 ## Embedding panel
 
@@ -213,7 +220,7 @@ Click **Omega embeddings · 2D projection** under the grid to expand it. One sca
 | Endpoint | What it returns |
 |---|---|
 | `GET /` | The dashboard UI |
-| `GET /api/scada/<wt_id>` | Downsampled 3-month SCADA series for a single turbine (JSON, debug aid) |
+| `GET /api/scada/<wt_id>` | Downsampled SCADA series for a single turbine (JSON, debug aid) |
 | `GET /api/replay?tps=N` | SSE stream: `meta`, `newton_status`, `tick`, `newton_prediction` (with PCA `coords`), `anomaly` (with `votes`), `complete` |
 | `GET /api/projections` | PCA-2 library coords for the embedding panel: `{library: [{x, y, label}], explained, loo_accuracy, k}` |
 | `POST /api/brief` | Fault brief for one window: `{turbine, window_start, window_end, votes, model: "nemotron" \| "newton"}` → `{observation, likely_cause, checks, model, latency_ms, cached}` |
@@ -227,9 +234,9 @@ app.py                         # Flask + SSE; tick loop; prediction release + an
 nemotron_client.py             # Window stats vs. peer → fault brief from NVIDIA Nemotron or Newton C 2.6 (JSON)
 build_library.py               # Offline: embed reference windows → library.json (run once)
 library.json                   # Precomputed n-shot library (scaler + vectors + fingerprint)
-newton_client.py               # Direct Query + local KNN:
+newton_client.py               # Omega 1.5 session + local KNN:
                                #   _get_client, ensure_scaler, _scale_frame,
-                               #   _embed_channel / _embed_window (Omega /query),
+                               #   _get_session / _embed_window (Inference API),
                                #   _knn, save_library / _load_library,
                                #   _build_library (disk → live fallback),
                                #   BackgroundClassifier (worker thread),
@@ -250,14 +257,14 @@ LICENSE                        # Apache-2.0
 ## Lessons learned
 
 - **Leakage discipline drives accuracy, not model tuning.** The first build classified almost everything backwards because the fault reference (WT05, Mar 7–17) was mostly *non-fault* hours and the only healthy reference was summer-only — so the KNN keyed on season and turbine identity, not on fault. Tightening the fault reference to WT05's sustained ~36 h outage, adding an autumn healthy baseline (WT06 Oct) to match the live season, and capping the healthy class fixed it. `_assert_disjoint()` enforces the rule in code.
-- **No lens, no session — Direct Query is simpler and stateless.** Embedding each window with `POST /api/lens/query` and running KNN locally removes the entire lens-runner orchestration (sessions, runner quotas, push pacing, orphan cleanup) that the earlier lens-based build wrestled with. See the [`atai-newton-omega-model`](https://github.com/archetypeai/agent-skills/tree/main/skills/atai-newton-omega-model) skill.
-- **`normalize_input: false` + a fitted global scaler** preserves cross-window amplitude so a stopped turbine looks different from a running one — the skill's recommended downstream pattern.
+- **One session, one query per window.** A session sets the window length once, and each query carries every channel. Classifying the replay takes 17 s, against 79 s for the earlier version, which sent one Direct Query request per channel to Omega 1.4. Both raise the same alerts at the same times.
+- **A fitted global scaler** puts the library and live windows in one reference frame, so a stopped turbine looks different from a running one.
 
 ## Credits
 
 - **SCADA data**: Cubico Sustainable Investments, Penmanshiel wind farm. Zenodo records [16807304](https://zenodo.org/records/16807304) (newer) and [5946808](https://zenodo.org/records/5946808) (original); HLRS WindLab [mirror](https://windlab.hlrs.de/dataset/zenodo-16807304/resource/b16ea689-f8ca-4873-bf19-81110daf191c). CC-BY-4.0.
-- **Inference**: Archetype AI Newton Direct Query API (`OmegaEncoder::omega_embeddings_1_4`) with local KNN classification — no lens, no session.
-- **Fault briefs**: NVIDIA Nemotron (`nvidia/nemotron-3-ultra-550b-a55b`) via the NVIDIA hosted API, or Newton C 2.6 (`Newton::c2_6_8b_fp8_260424d7a55d5e`) on `/api/lens/query`.
+- **Inference**: Archetype AI Inference API (Newton Omega 1.5, `omega-embedding`) with local KNN classification.
+- **Fault briefs**: NVIDIA Nemotron (`nvidia/nemotron-3.5-super-vl-120b-a12b`) via the NVIDIA hosted API, or Newton C 2.6 (`newton-c-2.6`) on `/api/inference/query`.
 - **Visual design**: [Archetype AI design system](https://github.com/archetypeai/agent-skills/blob/main/DESIGN.md) — Geist + Geist Mono, OKLCH palette, sharp 2 px radii.
 
 ## License
