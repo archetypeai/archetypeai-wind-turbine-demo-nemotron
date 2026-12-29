@@ -1,9 +1,9 @@
 """Penmanshiel turbine side-by-side anomaly demo.
 
-All inference runs through Newton's **Direct Query API** — no lenses, no
-sessions, no SSE plumbing. A background classifier (newton_client) embeds each
-window with the Omega encoder (one /query per channel) and scores it with a
-local KNN against an n-shot library. Verdicts stream into the same SSE stream
+All inference runs through Archetype AI's Inference API. A background
+classifier (newton_client) embeds each window with Newton Omega 1.5 (one query
+per window, all channels, through one session) and scores it with a local KNN
+against an n-shot library. Verdicts stream into the same SSE stream
 the browser reads, paced onto the replay timeline.
 
 Endpoints:
@@ -141,7 +141,7 @@ def brief():
 
 @app.route("/api/replay")
 def replay():
-    """SSE: live tick stream paced by tps, with Direct-Query Newton verdicts overlaid."""
+    """SSE: live tick stream paced by tps, with Newton verdicts overlaid."""
     try:
         tps = float(request.args.get("tps", "20"))
     except ValueError:

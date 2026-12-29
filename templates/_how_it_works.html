@@ -43,15 +43,15 @@
         {# Lane 2: classify each live window #}
         {{ box(150, 168, "Turbine sensor data", "WT01 · WT09", "128 rows ≈ 21 h") }}
         {{ box(318, 168, "z-score", "same scaler") }}
-        {{ box(486, 168, "Newton", "/api/lens/query ×4", kind="omega") }}
+        {{ box(486, 168, "Newton", "Omega 1.5 session", kind="omega") }}
         {{ box(654, 168, "KNN k=5", "vote vs library") }}
         {{ box(822, 168, "Verdict", "healthy / fault", "+ vote counts") }}
 
         {# Lane 3: brief a fault #}
         {{ box(150, 290, "State change", "winner ≥3 votes ahead", kind="fault") }}
         {{ box(318, 290, "Window stats", "flagged vs peer", "same hours, same wind") }}
-        {{ box(486, 264, "NVIDIA Nemotron", "3 Ultra · hosted API", kind="nemotron", h=48) }}
-        {{ box(486, 322, "Newton", "Archetype /query", kind="newton", h=48) }}
+        {{ box(486, 264, "NVIDIA Nemotron", "3.5 Super · hosted API", kind="nemotron", h=48) }}
+        {{ box(486, 322, "Newton", "C 2.6 · Archetype", kind="newton", h=48) }}
         {{ box(654, 290, "Fault brief", "observation · cause", "2–3 checks") }}
         {{ box(822, 290, "Anomaly feed", "toggle picks model") }}
 
